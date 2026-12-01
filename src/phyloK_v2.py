@@ -89,7 +89,7 @@ class PhyloKernel:
         self.Rnn = None
 
         self.alpha = np.array([])
-        self.psc = 0.0 # phylo signal constant
+        self.psc = np.inf # phylo signal constant, we get alpha = exp(-psc)
         self.init_u = -2.0
 
         self.verbose = verbose
@@ -885,7 +885,6 @@ class PhyloKernel:
         Fit the model
         """
 
-        self.psc = self.init_u # arbitrary initial value for the phylogenetic correlation parameter
         self.X = X # store the training data for prediction
 
         if self.process == 'BM':
@@ -902,7 +901,8 @@ class PhyloKernel:
             assert vcv is not None, "OU needs path length matrix as input"
             assert np.all(np.diag(vcv) == 0.0),\
                     "OU needs path length matrix as input"
-
+            
+            self.psc = self.init_u # arbitrary initial value for the phylogenetic correlation parameter
             self.fullK_opt(y, X, vcv)
 
         elif self.process == 'none':

@@ -19,7 +19,8 @@ def split_leaves(sorted_leaves, folds):
 
 def tree_postorder_g(root):
     """
-    Generator that yields nodes in postorder traversal of the tree rooted at root.
+    Generator that yields nodes in postorder traversal (the leafs are at the end of list)
+    of the tree rooted at root.
 
     Parameters
     ----------
@@ -47,6 +48,7 @@ def tree_postorder_g(root):
 def tree_postorder(root) -> list:
     """
     Return a list of nodes in postorder traversal of the tree rooted at root.
+    The leafs are at the end of the list.
 
     Parameters
     ----------

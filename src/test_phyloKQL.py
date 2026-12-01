@@ -202,9 +202,9 @@ def simulate_data(D, root, leaves, adj, C,
 
     elif data_model == 'linear':
         # linear pattern
-        b = -0.6 if bias is None else bias
-        # eta = 1.5*X[:, 0] + 1.5*X[:, 1] + b + e
-        eta = 1*rng.normal(0, 1.5, size=X.shape[0]) + 1.5*rng.normal(0, 2.5, size=X.shape[0]) + b + e
+        b = -0.5 if bias is None else bias
+        eta = X[:, 0] + 1.5*X[:, 1] + b + e
+        # eta = 1*rng.normal(0, 1.5, size=X.shape[0]) + 1.5*rng.normal(0, 2.5, size=X.shape[0]) + b + e
 
     else:
         raise ValueError(f"Unknown model: {data_model}")
