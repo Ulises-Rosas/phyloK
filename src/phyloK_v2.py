@@ -49,11 +49,11 @@ def R_u(T, u, center = False):
 
 class PhyloKernel:
     """
-    Phylogenetic kernel regression model with error correlation structure.
+    Baseline: phyloK for continous response (Gaussian) with the RBF kernel.
     """
     def __init__(self, 
                  kernel='rbf',
-                 max_iter=300, 
+                 max_iter=100, 
                  lam=0.1,
                  warm_start = False,
                  tol = 0.001,
@@ -70,7 +70,7 @@ class PhyloKernel:
         self.use_bracketing = False # for phylo signal optimization
 
         self.memory_qn = 20
-        self.do_corr = True # do correction or not
+        self.do_corr = False # do correction or not
         self.corr_type = 'shrink'
         self.corr_scale_error = None # continuous: no scaling (conditional mean in y units); 'std' for Logistic/Multinomial
         self.training_tree = None # for fast tree-based solve of R^-1 b, if available
@@ -143,7 +143,7 @@ class PhyloKernel:
         return simple_centerK(K) if self.center_kernel else K
 
     def __repr__(self):
-        return f"PhyloKernel(kernel={self.kernel}, max_iter={self.max_iter}, lam={self.lam}, warm_start={self.warm_start}, tol={self.tol}, center_kernel={self.center_kernel})"
+        return f"{self.reg} phyloK(kernel={self.kernel}, max_iter={self.max_iter}, gamma={self.gamma}, lam={self.lam}, warm_start={self.warm_start}, tol={self.tol})"
     
     def set_params(self, **params):
         """
@@ -1220,7 +1220,7 @@ class PhyloKernel:
             score
         """
         assert len(self.alpha) > 0, "The model needs to be fitted first"
-        assert metric in ['rmse', 'r2'], "Invalid metric for continuous regression: use 'rmse' or 'r2'"
+        assert metric in ['rmse', 'r2', 'nrmse'], "Invalid metric for continuous regression: use 'rmse' or 'r2'"
         
         # predict function is defined 
         # in the subclass
@@ -1228,7 +1228,10 @@ class PhyloKernel:
 
         if metric == 'rmse':
             return np.sqrt(np.mean((y_pred - y_test) ** 2))
-                    
+
+        elif metric == 'nrmse':
+            return np.sqrt(np.mean((y_pred - y_test) ** 2)) / y_test.std()
+
         else:
             u = ((y_test - y_pred) ** 2).sum()
             v = ((y_test - y_test.mean()) ** 2).sum()
@@ -1238,15 +1241,11 @@ class PhyloKernel:
 # region: Logistic regression
 class Logistic(PhyloKernel):
     """
-    Kernel Ridge Generalized Estimating Equations for 1 cluster.
-    Using 1 cluster is what phylogenetic regresion deals with.
-
-    This class is a subclass of KRGEE and implements the logistic function
-    for the estimation of the mu vector and diagonal W matrix (derivative of mu).
+    Logistic phyloK
     """
     def __init__(self,
                  kernel='rbf',
-                 max_iter=300, 
+                 max_iter=100, 
                  lam=0.1,
                  warm_start = False,
                  tol = 0.001,
@@ -1396,15 +1395,11 @@ class Logistic(PhyloKernel):
 # region: Multinomial regression
 class Multinomial(PhyloKernel):
     """
-    Kernel Ridge Generalized Estimating Equations for 1 cluster.
-    Using 1 cluster is what phylogenetic regresion deals with.
-
-    This class is a subclass of KRGEE and implements the multinomial function
-    for the estimation of the mu vector and diagonal W matrix (derivative of mu).
+    Multinomial phyloK
     """
     def __init__(self,
                  kernel='rbf',
-                 max_iter=300, 
+                 max_iter=100, 
                  lam=0.1,
                  warm_start = False,
                  tol = 0.001,
