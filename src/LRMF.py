@@ -3,10 +3,12 @@ import numpy as np
 def check_convergence(x_old, x_new, threshold=1e-6):
     max_updt = np.linalg.norm(x_new - x_old, ord = np.inf)
     w_max    = np.linalg.norm(x_new, ord = np.inf)
-    if w_max == 0.0 or max_updt/w_max <= threshold:
-        return True
     
-    return False
+    rel_diff = max_updt/w_max
+    if w_max == 0.0 or rel_diff <= threshold:
+        return (rel_diff, True)
+    
+    return (rel_diff, False)
 
 def get_Options(X, nan_value = 0):
     if np.isnan(nan_value):
@@ -85,14 +87,15 @@ def ALS(M_train,
         epsilon = 1e-6,
         max_epochs = 1000, 
         rng = np.random.default_rng(12038),
-        nan_value = 0):
+        nan_value = 0, verbose = False):
 
 
     Oij = get_Options(M_train, nan_value = nan_value)
     Ik  = np.eye(k)
     A,B = init_AB(k, M_train.shape, rng = rng)
     
-    for _ in range(max_epochs):
+    for i_ in range(max_epochs):
+
         Ac = np.copy(A)
         Bc = np.copy(B)
         # row and columns
@@ -115,8 +118,14 @@ def ALS(M_train,
             # update rule of B[:k]
             B[:,j] = np.linalg.solve( Ai.T @ Ai + lam2*Ik, Ai.T @ Mik )
 
-        if check_convergence(Ac, A, epsilon) and\
-           check_convergence(Bc, B, epsilon):
+
+        A_diff, A_converged = check_convergence(Ac, A, epsilon)
+        B_diff, B_converged = check_convergence(Bc, B, epsilon)
+
+        if verbose:
+            print(f"Epoch {i_+1}/{max_epochs}, A update: {A_diff:.6f}, B update: {B_diff:.6f}")
+
+        if A_converged and B_converged:
             break
     
     return A, B

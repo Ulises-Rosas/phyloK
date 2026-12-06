@@ -351,8 +351,45 @@ def get_D_ordered(nodes, leaves):
     """
     adj = get_adj(nodes)
     C = get_C(nodes, adj)
-    return get_APSP(leaves, adj, C) # path lengths between tips, O(n^2)
+    D =  get_APSP(leaves, adj, C) # path lengths between tips, O(n^2)
+    
+    return D
 
+def get_scaled_tree(tree_file, names):
+    """
+    Get the scaled tree from the tree file and the names of the leaves.
+
+    Parameters
+    ----------
+    tree_file : str
+        path to the tree file in Newick format
+
+    names : list
+        list of leaf names in the order of X and y
+
+    Returns
+    -------
+    T : np.ndarray
+        distance matrix ordered by leaves, T[i, j] = path length between leaves[i] and leaves[j] scaled by 2 / max(D)
+
+    nodes : list
+        list of nodes from the tree parser parseNewickTree
+    """
+    with open(tree_file) as f:
+        newick = f.readline().strip()
+
+    nodes, _ = parseNewickTree(newick)
+    leaf_nodes = {n.name: n for n in nodes if is_leaf(n)}
+    leaves_ordered = [leaf_nodes[name] for name in names]
+
+    T = get_D_ordered(nodes, leaves_ordered)  # path lengths between tips    
+    m = 2.0 / np.max(T)
+    
+    T /= np.max(T)
+    T *= 2.0
+    scale_edges(nodes, m)
+    
+    return T, nodes
 
 def scale_edges(nodes, multiplier):
     """
@@ -376,179 +413,180 @@ def scale_edges(nodes, multiplier):
 
 # region: mat vec multiplication
 
-# with open("test_tree_v7.txt") as f:
-#     newick = f.readline().strip()
+def test_mat_vec_mult():
+    with open("../examples/test_tree_v7.txt") as f:
+        newick = f.readline().strip()
 
-# nodes, root = parseNewickTree(newick)
-# leaves = [n for n in nodes if is_leaf(n)]
-# n = len(leaves)
-# names = [n.name for n in leaves]                 # row order of X, y and T
+    nodes, root = parseNewickTree(newick)
+    leaves = [n for n in nodes if is_leaf(n)]
+    n = len(leaves)
+    names = [n.name for n in leaves]                 # row order of X, y and T
 
-# # ------------------------------------- 2. circle data and phylogeny-informed split
-# D = get_D_ordered(nodes, leaves)
-# T = 2 * D / np.max(D)                             # rescaled path lengths: r_ij = exp(-alpha t_ij)
+    # ------------------------------------- 2. circle data and phylogeny-informed split
+    D = get_D_ordered(nodes, leaves)
+    # height inverse
+    hi = 2/np.max(D) 
 
+    T =  D * hi  # rescaled path lengths: r_ij = exp(-alpha t_ij)
+    scale_edges(nodes, hi)
 
-# tree_nodes, root = parseNewickTree(newick)
-# height = np.max(D) / 2
-# scale_edges(tree_nodes, 1.0 / height)
+    train_idx = np.random.choice(n, size=int(0.3 * n), replace=False)
+    test_idx = np.setdiff1d(np.arange(n), train_idx)
 
-# train_idx = np.random.choice(n, size=int(0.5 * n), replace=False)
-# test_idx = np.setdiff1d(np.arange(n), train_idx)
-# spps_train = np.array(names)[train_idx]
-# n = len(spps_train)
+    spps_train = np.array(names)[train_idx]
 
-# tree_train = get_training_tree(tree_nodes, spps_train)   # (nodes, root)
+    n = len(spps_train)
+    z = len(test_idx)
 
-# spps_test = np.array(names)[test_idx]
-# training_leaves_set = set(spps_train)
-# T_test_train = D[np.ix_(test_idx, train_idx)]
+    spps_test = np.array(names)[test_idx]
+    training_leaves_set = set(spps_train)
 
-# name_of = {n.index: n.name for n in tree_nodes if is_leaf(n) and (n.name in training_leaves_set) }
-# # tree index -> name
-# row_of = {name: i for i, name in enumerate(spps_train)}
+    row_of = {name: i for i, name in enumerate(spps_train)}
+    test_row_of = {name: i for i, name in enumerate(spps_test)}
+    # name -> row index 
+    #then,  row_of[ name_of[ tree_index ] ] = tree index -> name -> row index.
 
-# row_of_test = {name: i for i, name in enumerate(spps_test)}
-# name_of_test = {n.index: n.name for n in tree_nodes if is_leaf(n) and (n.name not in training_leaves_set) }
-# # name -> row index 
-# #then,  row_of[ name_of[ tree_index ] ] = tree index -> name -> row index.
+    # random vector
+    V = np.random.normal(size = (n, 3))
+    u = 0
+    alpha = np.exp(-u)
+    # O(n^2 m) result
+    import timeit
 
+    def bf():
+        T_test_train = T[np.ix_(test_idx, train_idx)]
+        Rzn = np.exp(-alpha * T_test_train)
+        return Rzn @ V
 
-# # random vector
-# V = np.random.normal(size = (n, 3))
+    res1 = bf()
+    a = timeit.timeit(bf, number=500)
+    print(f"Time for naive mat vec multiplication: {a:.4f} seconds")
 
-# alpha = 1
-# # O(n^2 m) result
-# import timeit
-# Rzn = np.exp(- alpha * T_test_train)
-# timeit.timeit(stmt="res = Rzn @ V", globals=globals(), number=1000)
+    # id(v)
+    def pot():
+        L = tree_postorder(root)
+        while L:
+            v = L.pop()
+            if is_leaf(v):
+                if v.name in training_leaves_set:
+                    v.R = V[row_of[v.name]]
+                else:
+                    v.R = np.zeros(V.shape[1])
 
-# # from phyloK.alpha_beta_weighting import tree_postorder_g
+                v.w = np.exp(-alpha * v.branch_length)
+                continue
 
+            # l, r  = v.left, v.right
+            v.R = v.left.w * v.left.R + v.right.w * v.right.R
+            v.w = np.exp(-alpha * v.branch_length)
 
-# def pot():
-#     for v in tree_postorder_g(root):
-#         if is_leaf(v):
-#             if v.name in training_leaves_set:
-#                 v.R = V[row_of[v.name]]
-#             else:
-#                 v.R = np.zeros(V.shape[1])
-#             continue
-
-#         l, r  = v.left, v.right
-#         r_l = np.exp(-alpha * l.branch_length)
-#         r_r = np.exp(-alpha * r.branch_length)
-
-#         v.R = r_l * l.R + r_r * r.R
-
-#     # for n in tree_nodes:
-#     #     print(n.index, n.name, n.R)
-#     res2 = np.zeros((y_train.shape[0], V.shape[1]))        
-
-#     S = [root]
-#     while S:
-#         v = S.pop()
-#         if v == root:
-#             v.Rp = np.zeros(V.shape[1])
-#             S.append(v.left)
-#             S.append(v.right)
-#             continue
-        
-#         # parent
-#         p = v.ancestor
-#         # sister
-#         s = p.left if p.right == v else p.right
-
-#         # ou correlation for sister and parent
-#         # r_s = np.exp(-alpha * s.branch_length)
-#         r_v = np.exp(-alpha * v.branch_length)
-#         r_vs = np.exp(-alpha * (v.branch_length + s.branch_length))
-
-#         # v.Rp = r_v * ( r_s * s.R + p.Rp )
-#         v.Rp = r_vs * s.R  + r_v * p.Rp 
-        
-#         if is_leaf(v):
-#             #print(v.Rp)
-#             if v.name not in training_leaves_set:
-#                 res2[ row_of_test[ v.name ] ] = v.Rp
-#             continue
-
-#         S.append(v.left)
-#         S.append(v.right)
-
-# import treeswift as ts
-# tree = ts.read_tree_newick("test_tree_v5.txt")
-# tree.scale_edges(1.0 / height)
-# def pot2():
-
-#     for v in tree.traverse_postorder():
-#         if v.is_leaf():
-#             if v.label in training_leaves_set:
-#                 v.R = V[row_of[v.label]]
-#             else:
-#                 v.R = np.zeros(V.shape[1])
-#             continue
-
-#         l, r  = v.children
-#         r_l = np.exp(-alpha * l.edge_length)
-#         r_r = np.exp(-alpha * r.edge_length)
-
-#         v.R = r_l * l.R + r_r * r.R
-
-#     # for n in tree_nodes:
-#     #     print(n.index, n.name, n.R)
-
-#     res2 = np.zeros((y_train.shape[0], V.shape[1]))
-#     for v in tree.traverse_preorder():
-#         if v.is_root():
-#             v.Rp = np.zeros(V.shape[1])
-#             continue
-
-#         p = v.get_parent()
-#         # assuming binary tree
-#         s = p.children[0] if p.children[1] == v else p.children[1]
-
-#         # r_s = np.exp(-alpha * s.edge_length)
-#         r_v = np.exp(-alpha * v.edge_length)
-#         r_vs = np.exp(-alpha * (v.edge_length + s.edge_length))
-
-#         v.Rp = r_vs * s.R  + r_v * p.Rp 
-#         if v.is_leaf():
-#             if v.label in training_leaves_set:
-#                 continue
-
-#             res2[ row_of_test[ v.label ] ] = v.Rp
+        res2 = np.empty((z, V.shape[1]))        
+        S = [root]
+        while S:
+            v = S.pop()
+            if v == root:
+                v.Rp = np.zeros(V.shape[1])
+                S.append(v.left)
+                S.append(v.right)
+                continue
             
+            # parent
+            # p = v.ancestor
+            # sister
+            s = v.ancestor.left if v.ancestor.right == v else v.ancestor.right
 
-# timeit.timeit(stmt=pot,globals=globals(), number=1000)
-# timeit.timeit(stmt=pot2,globals=globals(), number=1000)
+            # ou correlation for sister and parent
+            v.Rp = v.w * ( s.w * s.R + v.ancestor.Rp )
+            
+            if is_leaf(v):
+                #print(v.Rp)
+                if v.name not in training_leaves_set:
+                    res2[ test_row_of[ v.name ] ] = v.Rp
+                continue
 
-# diff = np.abs(res - res2).max()
-# print(f"max difference between O(n^2 m) and O(n m) results: {diff:.3g}")
+            S.append(v.left)
+            S.append(v.right)
+
+        return res2
+
+    res2 = pot()
+    abs_err = np.max(np.abs(res1 - res2))
+    print("max abs error:", abs_err)
+
+    import treeswift as ts
+    tree = ts.read_tree_newick("../examples/test_tree_v7.txt")
+    tree.scale_edges(hi)
+    def pot2():
+
+        for v in tree.traverse_postorder():
+            if v.is_leaf():
+                if v.label in training_leaves_set:
+                    v.R = V[row_of[v.label]]
+                else:
+                    v.R = np.zeros(V.shape[1])
+
+                v.w = np.exp(-alpha * v.edge_length)
+                continue
+
+            l, r  = v.children
+            v.R = l.w * l.R + r.w * r.R
+            v.w = np.exp(-alpha * v.edge_length) if not v.is_root() else None
+
+
+
+        res2 = np.zeros((z, V.shape[1]))
+        for v in tree.traverse_preorder():
+            if v.is_root():
+                v.Rp = np.zeros(V.shape[1])
+                continue
+
+            p = v.get_parent()
+            # assuming binary tree
+            s = p.children[0] if p.children[1] == v else p.children[1]
+
+            v.Rp = v.w * ( s.w * s.R + p.Rp )
+            if v.is_leaf():
+                if v.label in training_leaves_set:
+                    continue
+                res2[ test_row_of[ v.label ] ] = v.Rp
+
+        return res2
+
+    res2 = pot2()
+    abs_err = np.max(np.abs(res1 - res2))
+    print("max abs error for treeswift:", abs_err)
+                
+    A = timeit.timeit(stmt=pot,globals=globals(), number=500)
+    B = timeit.timeit(stmt=pot2,globals=globals(), number=500)
+
+    print(f"Time for phyloK tree traversal: {A:.4f} seconds")
+    print(f"Time for treeswift tree traversal: {B:.4f} seconds")
+    # print(f"Time for numba tree traversal: {time_numba:.4f} seconds")
 
 # endregion: mat vec multiplication
 
 
 if __name__ == "__main__":
-    children, parent, length, root, leaves = random_tree(4, seed=1)
-    alpha = 0.7
-    n = len(leaves)
-    idx = {v: i for i, v in enumerate(leaves)}
+    test_mat_vec_mult()
+    # children, parent, length, root, leaves = random_tree(4, seed=1)
+    # alpha = 0.7
+    # n = len(leaves)
+    # idx = {v: i for i, v in enumerate(leaves)}
 
-    t = patristic_distances(children, parent, length, root, leaves)
-    A = np.exp(-alpha * t)
-    np.fill_diagonal(A, 1.0)
+    # t = patristic_distances(children, parent, length, root, leaves)
+    # A = np.exp(-alpha * t)
+    # np.fill_diagonal(A, 1.0)
 
-    rng = np.random.default_rng(42)
-    b_vec = rng.normal(size=n)
-    b = {leaves[i]: b_vec[i] for i in range(n)}
+    # rng = np.random.default_rng(42)
+    # b_vec = rng.normal(size=n)
+    # b = {leaves[i]: b_vec[i] for i in range(n)}
 
-    x_fast = solve_A_inv_b(children, parent, length, alpha, root, b, leaves)
-    x_fast_vec = np.array([x_fast[v] for v in leaves])
+    # x_fast = solve_A_inv_b(children, parent, length, alpha, root, b, leaves)
+    # x_fast_vec = np.array([x_fast[v] for v in leaves])
 
-    x_brute = np.linalg.solve(A, b_vec)
+    # x_brute = np.linalg.solve(A, b_vec)
 
-    print("n leaves:", n)
-    print("max abs error:", np.max(np.abs(x_fast_vec - x_brute)))
-    print("fast  x[:5]:", x_fast_vec[:5])
-    print("brute x[:5]:", x_brute[:5])
+    # print("n leaves:", n)
+    # print("max abs error:", np.max(np.abs(x_fast_vec - x_brute)))
+    # print("fast  x[:5]:", x_fast_vec[:5])
+    # print("brute x[:5]:", x_brute[:5])

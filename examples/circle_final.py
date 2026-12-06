@@ -19,43 +19,34 @@ import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import roc_auc_score
 
-from phylokrr.treeio import parseNewickTree, is_leaf
 from phyloK.block_cross_validation import k_fold_cv_weigthed
 from phyloK.phyloK_v2 import Logistic
-from phyloK.tree_solve import get_training_tree, get_D_ordered, scale_edges
+from phyloK.tree_solve import get_training_tree, get_scaled_tree
 
 
 if __name__ == "__main__":
 
     seed = 12038
 
-    # ------------------------------------------------------------------ 1. tree
-    with open("test_tree_v5.txt") as f:
-        newick = f.readline().strip()
-
-    nodes, root = parseNewickTree(newick)
-    leaves = [n for n in nodes if is_leaf(n)]
-    n = len(leaves)
-    names = [n.name for n in leaves]                 # row order of X, y and T
+    # tree file
+    tree_file = "test_tree_v5.txt"
 
     # ------------------------------------- 2. circle data and phylogeny-informed split
     # simulated by simulate_circle.py (predictors and errors under Brownian motion,
     # y = 1 if Logistic(1.35 - sqrt(x1^2 + 1.5 x2^2) + e) >= 1/2, split with rho = 5)
     data = np.load("circle_data.npz")
-    assert list(data["names"]) == names, "circle_data.npz does not match the tree"
+    names = data["names"]
+
     X, y = data["X"], data["y"]
+    n = X.shape[0]
     train_idx, test_idx = data["train_idx"], data["test_idx"]
 
-    D = get_D_ordered(nodes, leaves)
-    T = 2 * D / np.max(D)                             # rescaled path lengths: r_ij = exp(-alpha t_ij)
+    T, nodes = get_scaled_tree(tree_file, names)
+
     T_train = T[np.ix_(train_idx, train_idx)]
     T_test_train = T[np.ix_(test_idx, train_idx)]
 
-    # training tree: branch lengths on the scale of T (divided by the tree height,
-    # max(D) / 2), pruned to the training taxa, in the row order of X_train
-
-    scale_edges(nodes, 2.0 / np.max(D) )
-    spps_train = np.array(names)[train_idx]
+    spps_train = names[train_idx]
     tree_train = get_training_tree(nodes, spps_train)   # (nodes, root)
 
     X_train, y_train = X[train_idx], y[train_idx]
@@ -71,9 +62,9 @@ if __name__ == "__main__":
     model = Logistic(tol=1e-6, max_iter=100, kernel='rbf', verbose=False)
     # model.process = 'OU'               # tree-biased kernel k = k_x + exp(-alpha t)
     # model.use_quasi_newton = True      # L-BFGS-B
-    model.do_corr = False               # correction of Eq. 6 during CV
-    model.corr_scale_error = 'std'     # residuals scaled by their standard deviation
-    model.agop_exclude_identity = True  # keep M = I if no AGOP iteration lowers the objective
+    # model.do_corr = False               # correction of Eq. 6 during CV
+    # model.corr_scale_error = 'std'     # residuals scaled by their standard deviation
+    # model.agop_exclude_identity = True  # keep M = I if no AGOP iteration lowers the objective
     # model.agop_iter = 5
     # model.agop_nogreedy = False        # keep a new M only if it lowers the objective
     model.memory_qn = len(train_idx)
@@ -94,8 +85,8 @@ if __name__ == "__main__":
 
     model.set_params(**best)
     model.set_training_tree(tree_train, spps_train)   # tree-based solve in the fit and the prediction
-    model.do_agop = True               # AGOP after the CV
-    model.agop_diag = True
+    model.do_agop = True      # AGOP after the CV
+    # model.agop_diag = True  # diagonal agop is the default, but can be set to False for a full p 
     start = time.time()
     model.fit(X_train, y_train, T_train)
     print(f"fit ({time.time() - start:.1f} s): alpha = {np.exp(-model.psc):.3g}")
@@ -107,6 +98,7 @@ if __name__ == "__main__":
     # ------------------------------------------------------------- 5. prediction
     model.do_corr = False
     p_uncorr = model.predict_proba(X_test, T_test_train)    # unconditioned prediction
+    
     model.do_corr = True
     p_corr = model.predict_proba(X_test, T_test_train)      # with the correction of Eq. 6
 
