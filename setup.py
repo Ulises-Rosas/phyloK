@@ -2,6 +2,7 @@
 
 import setuptools
 from distutils.core import setup
+from runpy import run_path
 
 dependencies = [
     "numpy",
@@ -14,11 +15,12 @@ with open('README.md') as readme_file:
     readme = readme_file.read()
 
 setup(name = "phyloK",
-     version = '1.4.2',
+     version = run_path("src/__init__.py")["__version__"],
     #   long_description = readme,
     #   long_description_content_type = 'text/markdown',
       packages = ['phyloK'],
       package_dir = {'phyloK': 'src'},
+      entry_points = {'console_scripts': ['phylok=phyloK.cli:main']},
       python_requires='>=3.5',
       install_requires = dependencies,
       zip_safe = False,

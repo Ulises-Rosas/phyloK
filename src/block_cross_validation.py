@@ -176,9 +176,17 @@ def k_fold_cv_weigthed(X, y, vcv, model, W,
                        metric = 'log_loss',
                        cores = 5,
                        nodes = None,
-                       leaves = None,):
+                       leaves = None,
+                       *,
+                       candidates=None,
+                       return_scores=False):
     """
     Perform k-fold cross-validation with weighted sampling of training data.
+
+    Pass candidates to evaluate a fixed matrix of parameter combinations, with
+    columns in params order. With return_scores, return the best parameters,
+    the evaluated matrix, and the mean validation error across folds for each
+    row. The best parameters still use the fold-size-weighted score.
     """
     
     model.verbose = False
@@ -186,7 +194,14 @@ def k_fold_cv_weigthed(X, y, vcv, model, W,
     rng = np.random.RandomState(seed=seed)
     
     # X = X_train
-    P_r, P_index, P_n = sample_hyperParams(params, seed, sample, verbose)
+    if candidates is None:
+        P_r, P_index, P_n = sample_hyperParams(params, seed, sample, verbose)
+    else:
+        P_n = list(params)
+        P_index = {name: i for i, name in enumerate(P_n)}
+        P_r = np.asarray(candidates)
+        if P_r.ndim != 2 or not len(P_r) or P_r.shape[1] != len(P_n):
+            raise ValueError("Expected a nonempty candidate matrix with one column per parameter")
     
     # if lambda is present, then sort by lambda
     P_r = sort_P_r(P_r, P_index)
@@ -200,6 +215,8 @@ def k_fold_cv_weigthed(X, y, vcv, model, W,
     # linked list to store all the errors
     all_errors = deque([])
     myfolds = weighted_sample(W, rng, folds=folds)
+    if return_scores:
+        fold_error_sum = np.zeros(len(P_r))
 
     # O(n^3*folds*sample)
     for i, (train_idx, test_idx) in enumerate(myfolds):
@@ -270,6 +287,10 @@ def k_fold_cv_weigthed(X, y, vcv, model, W,
             for j, p_j in enumerate(P_r) if j != init_idx
         )
         all_errors.extend(preout)
+        if return_scores:
+            fold_error_sum[init_idx] += init_err / len(y_test)
+            for candidate_idx, error in preout:
+                fold_error_sum[candidate_idx] += error / len(y_test)
 
     # O(sample*folds)
     out = {}
@@ -295,4 +316,6 @@ def k_fold_cv_weigthed(X, y, vcv, model, W,
     model.copy_R_inv = False
     # let the model start with new alpha
     model.warm_start = False
+    if return_scores:
+        return best_, P_r, fold_error_sum / len(myfolds)
     return best_
