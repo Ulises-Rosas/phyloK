@@ -182,13 +182,15 @@ def simulate_data(D, root, leaves, adj, C,
 
     elif data_model == 'friedman':
         # Friedman function
-        X = rng.multivariate_normal(np.zeros(n), V, 10).T
-        # X[:,1] = np.sin(X[:,0])
-        # X[:,2] = np.cos(X[:,0])
-        # X[:,3] = np.sin(X[:,1]) * np.cos(X[:,2])
-        # X[:,4] = 0.25*(X[:,3])**2
+        try:
+            X = rng.multivariate_normal(np.zeros(n), V, 10).T
+        except np.linalg.LinAlgError:
+            V = V + 1e-6 * np.eye(n)
+            X = rng.multivariate_normal(np.zeros(n), V, 10).T
+
         b = -0.5 if bias is None else bias
-        f_friedman = 10*np.sin(np.pi*X[:, 0]*X[:, 1]) + 20*(X[:, 2] - 0.5)**2 + 10*X[:, 3] + 5*X[:, 4]
+        f_friedman = 10*np.sin(np.pi*X[:, 0]*X[:, 1]) + 20*(X[:, 2] - 0.5)**2 + 10*X[:, 3] + 5*X[:, 4] + b
+        f_friedman -= np.median(f_friedman)
         # eta = np.sqrt(c1) * standardize(f_friedman) + b + e
         eta = f_friedman + b + e
 
@@ -205,6 +207,7 @@ def simulate_data(D, root, leaves, adj, C,
         b = -0.5 if bias is None else bias
         eta = X[:, 0] + 1.5*X[:, 1] + b + e
         # eta = 1*rng.normal(0, 1.5, size=X.shape[0]) + 1.5*rng.normal(0, 2.5, size=X.shape[0]) + b + e
+
 
     else:
         raise ValueError(f"Unknown model: {data_model}")
@@ -309,8 +312,11 @@ def main(data_model = 'spiral', seed = 12038,
     # C1 = 2**rng.uniform(-3, 4, 56)
     # C2 = 2**rng.uniform(-3, 4, 56)
 
-    C1 = np.linspace(1, 2, num = 1)
-    C2 = np.linspace(1, 2, num = 1)
+    # C1 = np.linspace(1, 2, num = 1)
+    # C2 = np.linspace(1, 2, num = 1)
+
+    C1 = [2**(-14)]
+    C2 = [1.4119076181640888]
 
 
     out = {} 
@@ -329,6 +335,7 @@ def main(data_model = 'spiral', seed = 12038,
                 lkrr.agop_iter = agop_iter
                 lkrr.agop_nogreedy = agop_nogreedy 
                 lkrr.agop_diag = agop_diag
+                lkrr.use_bracketing =  False
                 log_reg = LogisticRegression()
                 rf_model = RandomForestClassifier(n_estimators=100, random_state=seed)
 
@@ -364,6 +371,7 @@ def main(data_model = 'spiral', seed = 12038,
                     low_vals = np.sum(W < 1e-8)
                     print(f"Number of probs below 1e-8: {low_vals}")
 
+                return
 
                 X_train, X_test = X[train_idx, :], X[test_idx, :]
                 y_train, y_test = y[train_idx], y[test_idx]
@@ -378,8 +386,8 @@ def main(data_model = 'spiral', seed = 12038,
                 # this keeps time complexity 
                 # bellow n^2, but still adaptive enough
                 # lkrr.memory_qn = np.sqrt(X_train.shape[0]).astype(int)
-                # lkrr.memory_qn = X_train.shape[0]
-                lkrr.memory_qn = 20
+                lkrr.memory_qn = X_train.shape[0]
+                # lkrr.memory_qn = 20
 
                 test_ratio =  np.sum(y_test == 1)/len(y_test)
                 train_ratio = np.sum(y_train == 1)/len(y_train)
@@ -424,7 +432,7 @@ def main(data_model = 'spiral', seed = 12038,
                     nodes = tree_train[0],
                     leaves = spps_train
                 )
-                # lkrr_best_params =  {'lam': np.float64(0.0004584623587215366), 'gamma': np.float64(0.258906851741006), 'corr': np.float64(0.049260178183150566)}
+                # lkrr_best_params =   {'lam': np.float64(0.0011797748480512186), 'gamma': np.float64(0.030815456633105233)}
                 # lkrr_best_params =   {'lam': np.float64(0.02292311793607683), 'gamma': np.float64(0.06845563584015797), 'corr': np.float64(0.3752329919328113)}
                 if nested_loop_verbose:
                     print('lkrr (+ phylo K) CV Time: ', time.time() - start)
@@ -456,6 +464,23 @@ def main(data_model = 'spiral', seed = 12038,
                 if nested_loop_verbose:
                     print('alpha param:', np.exp(-lkrr.psc))
                     print('signal (meaningless if process is not OU):',lkrr.psc)
+
+
+
+                R = getattr(lkrr, 'Rnn', None)
+                n = lkrr.X.shape[0]
+                W = lkrr.alpha.reshape(n + 1, -1, order='F')[1:, :] # drop the bias row
+                K_x = lkrr.get_K(lkrr.X, lkrr.X) # data kernel, with the AGOP matrix M if any
+
+                var_x = np.var(K_x @ W, axis=0).sum()
+                var_tree = np.var(R @ W, axis=0).sum()
+
+                print("Variance of data kernel:", var_x)
+                print("Variance of tree kernel:", var_tree)
+                print("signal-to-noise ratio:", 10* np.log10(var_x / var_tree))
+
+
+                
 
                 lkrr.do_corr = False
                 # just to check how it is doing without correction 
