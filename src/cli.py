@@ -1,13 +1,9 @@
-"""Train phyloK models from trait tables and predict from saved fits."""
+"""Train phyloK models, predict from saved fits, and perturb simulation trees."""
 
 import argparse
 import csv
-import json
-import os
-from contextlib import contextmanager
+import pickle
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from zipfile import BadZipFile
 
 import numpy as np
 from phylokrr.treeio import dfs_distances, get_adj, get_C, is_leaf, parseNewickTree
@@ -16,6 +12,7 @@ from phyloK import __version__
 from phyloK.alpha_beta_weighting import alpha_weighting, split_data_idx
 from phyloK.block_cross_validation import k_fold_cv_weigthed
 from phyloK.phyloK_v2 import Logistic, Multinomial, PhyloKernel, R_u
+from phyloK.tree_perturbation import perturb_trees
 from phyloK.tree_solve import get_D_ordered, get_training_tree, scale_edges
 
 
@@ -41,25 +38,34 @@ def read_csv(path):
 
 
 def read_traits(path, training=False):
+    # path = args.input
+    # training = True
     header, rows = read_csv(path)
     if not rows or "spps" not in header or (training and "y" not in header):
         required = "spps and y" if training else "spps"
         raise ValueError(f"{path} needs at least one data row and columns {required}")
+
+
     columns = {name: np.asarray(values) for name, values in zip(header, zip(*rows))}
     species = columns.pop("spps")
     if "" in species or len(set(species)) != len(species):
         raise ValueError("The spps column must contain unique, nonempty taxon names")
+    
     return species, columns.pop("y", None), columns
 
 
 def read_types(path, predictors):
     if path is None:
         return {}
+
+    # path = args.types
     header, rows = read_csv(path)
     if set(header) != {"column", "type"}:
         raise ValueError("The types CSV must have column and type headers")
+    
     types = {}
     for row in rows:
+        # row
         column, kind = row[header.index("column")], row[header.index("type")].lower()
         if column not in predictors or column in types or kind not in PREDICTOR_TYPES:
             raise ValueError(f"Invalid or repeated predictor type for {column!r}: {kind!r}")
@@ -78,6 +84,16 @@ def numeric_values(values, column):
 
 
 def fit_preprocessing(columns, types, train_idx):
+    """
+    Fit preprocessing parameters for each predictor column using the training taxa.
+
+    columns: dict of {name: array of values}
+    types: dict of {name: type} with type in {"continuous", "ordinal", "categorical", "binary"}
+    train_idx: indices of the training taxa
+
+    Returns a dict of {name: mean, scale} for continuous predictors and {name: levels} for categorical/binary predictors.
+    
+    """
     preprocessing = {}
     for name, column in columns.items():
         values = column[train_idx]
@@ -94,18 +110,34 @@ def fit_preprocessing(columns, types, train_idx):
 
 
 def transform_predictors(columns, preprocessing):
+    """
+    Transform predictor columns using the fitted preprocessing parameters.
+
+    Columns: dict of {name: array of values}
+    Preprocessing: dict of {name: mean, scale} for continuous predictors and {name: levels} for categorical/binary predictors.
+
+
+    It generates X matrix with normalized values for continous predictors and one-hot encoded values 
+    for categorical/binary predictors.
+    """
     blocks = []
     for name, encoding in preprocessing.items():
+        # name, encoding
         if name not in columns:
             raise ValueError(f"Missing predictor column {name!r}")
+        
         values = columns[name]
         if "levels" in encoding:
             if "" in values:
                 raise ValueError(f"Missing categorical values in predictor {name!r}")
+
+            # one-hot encode categorical/binary predictors
             blocks.append(values[:, None] == np.asarray(encoding["levels"]))
+
         else:
             numbers = numeric_values(values, name)
             blocks.append((numbers - encoding["mean"]) / encoding["scale"])
+
     return np.column_stack(blocks).astype(float)
 
 
@@ -139,65 +171,85 @@ def tree_tips(leaves, names):
 
 def partition(y, species, newick, args):
     labeled = y != ""
+    
     if args.split == "missing" or (args.split == "auto" and not labeled.all()):
         return np.flatnonzero(labeled), np.flatnonzero(~labeled)
+    
     if not labeled.all():
         raise ValueError("Use --split missing or --split auto when responses are blank")
+    
     test_count = int(args.test_fraction * len(species))
+
     if test_count == 0:
         raise ValueError("The tree split would hold out zero taxa. Use a larger --test-fraction or --split missing")
+    
     weights = alpha_weighting(newick, alpha=args.split_weight, tol=1e-15)
     weights = np.array([weights[name] for name in species])
     weights /= weights.sum()
     holdout, train = split_data_idx(test_count, weights, np.random.default_rng(args.seed))
+
     return np.sort(train), np.sort(holdout)
 
 
 def encode_response(y, train_idx, regression):
+
+    # args.regression = 'logistic'
+    # regression  = args.regression
+
     if regression == "continuous":
         labeled = y != ""
         values = np.empty(len(y))
         values[labeled] = numeric_values(y[labeled], "y")
         return values[train_idx], []
+
+    
     labels = sorted(set(y[train_idx]))
+
     if (regression == "logistic" and len(labels) != 2) or len(labels) < 2:
         raise ValueError(f"Training requires {'exactly' if regression == 'logistic' else 'at least'} two response classes")
+
+    # Check if there exist a label that only present on the test set.
     missing = sorted(set(y).difference(labels, {""}))
     if missing:
         raise ValueError(f"Classes missing from the training split: {', '.join(missing)}. Try another split seed or fraction")
+    
     indicators = (y[train_idx, None] == np.asarray(labels)).astype(float)
+
     return (indicators[:, 1] if regression == "logistic" else indicators), labels
 
 
-@contextmanager
-def output_file(path, *inputs, binary=False):
+def check_output_path(path, inputs):
     if any(source is not None and path.resolve() == source.resolve() for source in inputs):
         raise ValueError("The output path must be different from the input paths")
-    options = {"mode": "wb"} if binary else {"mode": "w", "encoding": "utf-8", "newline": ""}
-    stream = NamedTemporaryFile(dir=path.parent, delete=False, **options)
-    temporary = Path(stream.name)
-    try:
-        with stream:
-            yield stream
-        os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
 
 
 def train(args):
+    # args = argparse.Namespace()  # copy to allow mutation
+    # args.input = Path("../examples/cli_demo/traits.csv")
+    # args.tree = Path("../examples/cli_demo/taxa.nwk")
+    # args.types = Path("../examples/cli_demo/predictor_types.csv")
+
+    
     species, y, columns = read_traits(args.input, training=True)
     if not columns:
         raise ValueError("Supply at least one predictor column")
+    
     newick = args.tree.read_text(encoding="utf-8-sig").strip()
     nodes, leaves = parse_tree(newick)
     tips = tree_tips(leaves, species)
     train_idx, holdout_idx = partition(y, species, newick, args)
+    # train_idx, holdout_idx = np.flatnonzero(labeled), np.flatnonzero(~labeled)
+
     if len(train_idx) < 2:
         raise ValueError("Supply at least two training taxa with observed responses")
+
+    
     y_train, labels = encode_response(y, train_idx, args.regression)
+
     preprocessing = fit_preprocessing(columns, read_types(args.types, columns), train_idx)
+
     X_train = transform_predictors({name: values[train_idx] for name, values in columns.items()}, preprocessing)
+
     distances = get_D_ordered(nodes, tips)
     diameter = distances.max()
     if diameter <= 0 or not np.isfinite(diameter):
@@ -223,8 +275,8 @@ def train(args):
             seed=args.seed, verbose=False, metric="rmse" if args.regression == "continuous" else "log_loss",
         )
     model.set_params(**best)
-
-    model.do_agop = True
+    
+    model.do_agop = not args.no_agop
     model.agop_exclude_identity = True
     model.agop_diag = True    
 
@@ -238,26 +290,29 @@ def train(args):
         "train_species": species[train_idx].tolist(), "holdout_species": species[holdout_idx].tolist(),
         "params": {name: float(value) for name, value in best.items()}, "psc": float(model.psc),
     }
-    with output_file(args.out, args.input, args.tree, args.types, binary=True) as stream:
-        np.savez_compressed(stream, metadata=json.dumps(metadata), X=model.X, y=model.y,
-                            alpha=model.alpha, f_curr=model.f_curr,
-                            M=np.empty(0) if model.M is None else model.M)
+    check_output_path(args.out, (args.input, args.tree, args.types))
+    with args.out.open("wb") as stream:
+        pickle.dump({"metadata": metadata, "X": model.X, "y": model.y,
+                     "alpha": model.alpha, "f_curr": model.f_curr,
+                     "M": np.empty(0) if model.M is None else model.M},
+                    stream, protocol=pickle.HIGHEST_PROTOCOL)
     print(f"Saved {args.regression} model to {args.out} ({len(train_idx)} training, {len(holdout_idx)} held out)")
 
 
 def infer(args):
-    with np.load(args.model, allow_pickle=False) as archive:
-        metadata = json.loads(archive["metadata"].item())
-        if metadata.get("version") != MODEL_VERSION:
-            raise ValueError("Unsupported phyloK model file version")
-        regression = metadata["regression"]
-        model = MODELS[regression]()
-        model.set_params(**metadata["params"])
-        model.psc = metadata["psc"]
-        model.X, model.y = archive["X"], archive["y"]
-        model.alpha, model.f_curr = archive["alpha"], archive["f_curr"]
-        metric = archive["M"]
-        model.M = metric if metric.size else None
+    with args.model.open("rb") as stream:
+        state = pickle.load(stream)
+    metadata = state["metadata"]
+    if metadata.get("version") != MODEL_VERSION:
+        raise ValueError("Unsupported phyloK model file version")
+    regression = metadata["regression"]
+    model = MODELS[regression]()
+    model.set_params(**metadata["params"])
+    model.psc = metadata["psc"]
+    model.X, model.y = state["X"], state["y"]
+    model.alpha, model.f_curr = state["alpha"], state["f_curr"]
+    metric = state["M"]
+    model.M = metric if metric.size else None
 
     species, y, columns = read_traits(args.input)
     if args.holdout:
@@ -318,13 +373,35 @@ def infer(args):
         raise ValueError("The model produced nonfinite predictions")
 
     header = ["spps", "prediction"] + [f"probability_{label}" for label in labels]
-    with output_file(args.out, args.input, args.model, args.tree) as stream:
+    check_output_path(args.out, (args.input, args.model, args.tree))
+    with args.out.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(header + (["y"] if y is not None else []))
         for i, (name, prediction, probs) in enumerate(zip(species, predictions, probabilities)):
             writer.writerow([name, prediction, *probs] + ([y[i]] if y is not None else []))
     print(f"Wrote predictions for {len(species)} taxa to {args.out}")
 
+def read_newick_files(paths):
+    for path in paths:
+        with path.open(encoding="utf-8-sig") as stream:
+            for line in stream:
+                tree = line.strip()
+                if tree and not tree.startswith("#"):
+                    yield tree
+
+def perturb(args):
+    trees = perturb_trees(read_newick_files(args.input), spr_moves=args.spr_moves,
+                          branch_variance=args.branch_variance, seed=args.seed)
+    check_output_path(args.out, args.input)
+    first = next(trees, None)
+    if first is None:
+        raise ValueError("No input trees found")
+    count = 1
+    with args.out.open("w", encoding="utf-8") as output:
+        output.write(first + "\n")
+        for count, tree in enumerate(trees, 2):
+            output.write(tree + "\n")
+    print(f"Wrote {count} perturbed trees to {args.out}")
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="phylok", description=__doc__)
@@ -332,6 +409,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     training = commands.add_parser("train", help="Train and save a model")
     prediction = commands.add_parser("infer", help="Predict traits from a saved model")
+    perturbation = commands.add_parser("perturb-trees", help="Add error to rooted binary Newick trees")
     for command in (training, prediction):
         command.add_argument("--in", dest="input", type=Path, required=True, help="Input trait CSV")
         command.add_argument("--out", type=Path, required=True, help="Output file")
@@ -355,6 +433,13 @@ def main(argv=None):
     prediction.add_argument("--tree", type=Path, help="Newick tree including training and query taxa")
     prediction.add_argument("--holdout", action="store_true", help="Predict only taxa held out at training")
     prediction.add_argument("--no-correction", action="store_true", help="Skip the residual prediction correction")
+    perturbation.add_argument("--in", dest="input", type=Path, nargs="+", required=True,
+                              help="Newick files with one tree per line")
+    perturbation.add_argument("--out", type=Path, required=True, help="Output Newick file")
+    perturbation.add_argument("--spr-moves", type=int, default=0, help="Number of SPR moves per tree")
+    perturbation.add_argument("--branch-variance", type=float, default=0.0,
+                              help="Displacement variance as a multiple of the squared parent edge length")
+    perturbation.add_argument("--seed", type=int, help="Seed for reproducible perturbations")
     args = parser.parse_args(argv)
 
     if args.command == "train":
@@ -366,8 +451,9 @@ def main(argv=None):
                for value in (args.split_weight, args.tol, args.lam, args.gamma)):
             parser.error("Split weight, tolerance, lambda, and gamma must be finite and positive")
     try:
-        (train if args.command == "train" else infer)(args)
-    except (BadZipFile, OSError, EOFError, KeyError, TypeError, ValueError, csv.Error, np.linalg.LinAlgError) as exc:
+        {"train": train, "infer": infer, "perturb-trees": perturb}[args.command](args)
+    except (OSError, EOFError, KeyError, TypeError, ValueError, csv.Error,
+            pickle.UnpicklingError, np.linalg.LinAlgError) as exc:
         parser.error(str(exc))
 
 

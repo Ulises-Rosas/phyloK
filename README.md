@@ -22,58 +22,6 @@ pip install phylok
 
 or, from this folder, `pip install .`. Dependencies: `numpy`, `scipy`, `joblib`, and  `phylokrr`. The example below also uses `scikit-learn`.
 
-## Command line
-
-Install from this checkout with `pip install .`, then run:
-
-```sh
-phylok train --in traits.csv --tree taxa.nwk --out model.npz --regression logistic --types predictor_types.csv
-phylok infer --in traits.csv --model model.npz --out predictions.csv --holdout
-```
-
-Training takes one row per taxon with a unique `spps` value matching a tip in a
-rooted binary Newick tree. The `y` column contains a number for
-`--regression continuous`, one of two labels for `logistic`, or a class label
-for `multinomial`. The remaining columns are predictors. For example:
-
-```csv
-spps,wing_length,habitat,y
-Taxon_A,12.5,forest,carnivore
-Taxon_B,9.8,coast,herbivore
-Taxon_C,11.2,forest,
-Taxon_D,13.1,coast,carnivore
-Taxon_E,10.3,forest,herbivore
-```
-
-Predictors default to continuous. To declare other types, pass
-`--types predictor_types.csv` with a `column,type` header:
-
-```csv
-column,type
-habitat,categorical
-```
-
-`categorical` and `binary` predictors are one-hot encoded. `continuous` and
-numeric `ordinal` predictors are standardized with the training means and
-standard deviations. Inference uses the saved transformations and encodes any
-category unseen in training as all zeros for that predictor. Supply a value
-for every predictor.
-
-By default, training holds out rows with a blank `y`. When all responses are
-present, it uses the phylogeny-informed split with `--test-fraction 0.5` and
-`--split-weight 2`. Use `--split missing` to train on every labeled row.
-`--folds`, `--sample`, and `--cores` control cross-validation. Supply both
-`--lam` and `--gamma` to skip the search.
-The final fit uses five diagonal AGOP iterations by default. Model selection
-considers the AGOP fits only. Use `--no-agop` to skip feature reweighting.
-
-Inference predicts every row in its CSV by default. `--holdout` restricts
-predictions to taxa reserved by training. The input can omit `y`.
-The output contains taxon IDs, predictions, class probabilities for
-classification, and `y` if supplied. For taxa absent from the saved tree, pass
-`--tree` with a Newick tree containing the query and training taxa and
-preserving the distances among the training taxa. Use `--no-correction` for
-predictions without the latent residual correction.
 
 ## Example: the circle function
 
@@ -165,3 +113,56 @@ Notes:
 - AGOP is greedy. When no AGOP iteration lowers the objective, the fit without AGOP is kept (`model.M is None`). Here both predictors are relevant, so reweighting them does not help.
 - In `predict_proba`, `do_corr` switches the correction of predictions on or off.
 - The tree-based solve gives the same predictions as the dense solve (up to about 1e-13 here); it only changes the cost.
+
+
+## Command line
+
+```sh
+phylok train --in traits.csv --tree taxa.nwk --out model.pkl --regression logistic --types predictor_types.csv
+phylok infer --in traits.csv --model model.pkl --out predictions.csv --holdout
+```
+
+Training takes one row per taxon with a unique `spps` value matching a tip in a
+rooted binary Newick tree. The `y` column contains a number for
+`--regression continuous`, one of two labels for `logistic`, or a class label
+for `multinomial`. The remaining columns are predictors. For example:
+
+```csv
+spps,wing_length,habitat,y
+Taxon_A,12.5,forest,carnivore
+Taxon_B,9.8,coast,herbivore
+Taxon_C,11.2,forest,
+Taxon_D,13.1,coast,carnivore
+Taxon_E,10.3,forest,herbivore
+```
+
+Predictors default to continuous. To declare other types, pass
+`--types predictor_types.csv` with a `column,type` header:
+
+```csv
+column,type
+habitat,categorical
+```
+
+`categorical` and `binary` predictors are one-hot encoded. `continuous` and
+numeric `ordinal` predictors are standardized with the training means and
+standard deviations. Inference uses the saved transformations and encodes any
+category unseen in training as all zeros for that predictor. Supply a value
+for every predictor.
+
+By default, training holds out rows with a blank `y`. When all responses are
+present, it uses the phylogeny-informed split with `--test-fraction 0.5` and
+`--split-weight 2`. Use `--split missing` to train on every labeled row.
+`--folds`, `--sample`, and `--cores` control cross-validation. Supply both
+`--lam` and `--gamma` to skip the search.
+The final fit uses five diagonal AGOP iterations by default. Model selection
+considers the AGOP fits only. Use `--no-agop` to skip feature reweighting.
+
+New model files use pickle. Only load pickle models from sources you trust.
+Inference predicts every row in its CSV by default. `--holdout` restricts
+predictions to taxa reserved by training. The input can omit `y`.
+The output contains taxon IDs, predictions, class probabilities for
+classification, and `y` if supplied. For taxa absent from the saved tree, pass
+`--tree` with a Newick tree containing the query and training taxa and
+preserving the distances among the training taxa. Use `--no-correction` for
+predictions without the latent residual correction.
