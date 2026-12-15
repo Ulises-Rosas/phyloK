@@ -1,0 +1,3 @@
+column,type
+Habitat.Density,ordinal
+Migration,categorical

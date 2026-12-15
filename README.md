@@ -117,9 +117,15 @@ Notes:
 
 ## Command line
 
+### Training and inference
+
 ```sh
-phylok train --in traits.csv --tree taxa.nwk --out model.pkl --regression logistic --types predictor_types.csv
-phylok infer --in traits.csv --model model.pkl --out predictions.csv --holdout
+phylok train --in traits.csv --tree taxa.nwk\
+  --out model.pkl --regression logistic\
+  --types predictor_types.csv
+
+phylok infer --in traits.csv --model model.pkl\
+  --out predictions.csv --holdout
 ```
 
 Training takes one row per taxon with a unique `spps` value matching a tip in a
@@ -166,3 +172,59 @@ classification, and `y` if supplied. For taxa absent from the saved tree, pass
 `--tree` with a Newick tree containing the query and training taxa and
 preserving the distances among the training taxa. Use `--no-correction` for
 predictions without the latent residual correction.
+
+### Imputing missing traits
+```sh
+phylok imputation --in examples/imputation/traits.csv \
+      --tree examples/imputation/taxa.nwk\
+      --types examples/imputation/types.csv\
+      --out completed.csv
+```
+
+The [example](examples/imputation) has 24 bird species, five traits, and nine
+empty cells. It uses AVONET traits (Tobias et al.,
+2022) and a pruned BirdTree phylogeny (Jetz et al., 2012).
+
+Supply one row per taxon. The `spps` or `species` column must match tree tips.
+Every other column is a trait, including `y` if present. Empty fields indicate
+missing values by default. Use `--nan-char 'NaN'` for a file that marks gaps
+with the literal text `NaN`.
+
+Omit `--types` to treat all traits as continuous. The optional `column,type`
+CSV accepts the same types as training. The example declares `Habitat.Density`
+as ordinal and treats `Migration` codes as categories. Unlisted traits remain
+continuous.
+
+The default run initializes each gap from the three closest observed taxa
+and fits one epoch. Use `--max-epochs 0` for initialization alone, `--k` to
+change the neighbor count, or `--use-als` for alternating least squares.
+Epoch one uses 10 samples and two folds. Epoch two uses `--sample` and
+`--folds`. Later epochs keep candidates within the ranges of each trait's
+ten best previous candidates.
+
+To monitor validation error in the terminal, add `--test-fraction 0.2` and
+`--max-epochs 3` to the example. The default fraction is zero, which disables
+validation. Each trait contributes 20% of its **observed** values, rounded
+down. A categorical value is held out as one unit. The split uses the same
+tree weighting as training (`--split-weight 2`) and is reproducible with
+`--seed`. Existing gaps are never scored.
+
+The held-out values stay hidden from initialization and fitting. The terminal
+shows the error after initialization (epoch 0), after each epoch, and for the
+epoch returned by the convergence monitor. Lower is better. The score adds
+the mean normalized RMSE for numeric traits to the mean total variation
+distance for categorical traits. If a numeric holdout has zero variance, the
+score uses the remaining observations' standard deviation, or one if those
+are constant too. Use `--quiet` to suppress progress messages.
+
+The command writes two files with the same base name.
+
+- `completed.csv` preserves the input rows, columns, and observed values.
+  Binary and categorical fills use the original labels. Ordinal fills use
+  the closest observed numeric level.
+- `completed.pkl` contains the encoded matrix `X_fitted`, convergence
+  `monitor`, `val_errors`, and the species and column encodings. With
+  validation enabled, it also includes the held-out row indices `val_idx`,
+  their true values `X_val`, and the returned epoch's predictions
+  `X_val_fitted`. Both the CSV and `X_fitted` retain all observed values.
+  Use `--hard-categories` to save class indicators for imputed categories.

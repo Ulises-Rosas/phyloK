@@ -4,7 +4,6 @@ from collections import defaultdict
 
 
 import numpy as np
-from phylokrr.treeio import is_leaf
 from phyloK.alpha_beta_weighting import tree_postorder
 from phylokrr.treeio import parseNewickTree, is_leaf, get_adj, get_C, get_APSP
 
@@ -355,6 +354,34 @@ def get_D_ordered(nodes, leaves):
     
     return D
 
+def parse_tree(newick):
+    if not newick.endswith(";"):
+        raise ValueError("The tree must be a semicolon-terminated Newick tree")
+    try:
+        nodes, root = parseNewickTree(newick)
+    except (AssertionError, AttributeError, IndexError, TypeError, ValueError) as exc:
+        raise ValueError("Could not parse the Newick tree") from exc
+    if is_leaf(root) or any(
+        not is_leaf(node) and (node.left is None or node.right is None or isinstance(node.right, list))
+        for node in nodes
+    ):
+        raise ValueError("The phylogeny must be a rooted binary tree")
+    if any(not np.isfinite(node.branch_length) or node.branch_length < 0 for node in nodes):
+        raise ValueError("Tree branch lengths must be finite and nonnegative")
+    tips = [node for node in nodes if is_leaf(node)]
+    leaves = {node.name: node for node in tips}
+    if len(leaves) != len(tips):
+        raise ValueError("Each tree tip must have a unique name")
+    return nodes, leaves
+
+
+def tree_tips(leaves, names):
+    missing = sorted(set(names).difference(leaves))
+    if missing:
+        raise ValueError(f"Taxa missing from the tree: {', '.join(missing[:5])}")
+    return [leaves[name] for name in names]
+
+
 def get_scaled_tree(tree_file, names):
     """
     Get the scaled tree from the tree file and the names of the leaves.
@@ -375,19 +402,15 @@ def get_scaled_tree(tree_file, names):
     nodes : list
         list of nodes from the tree parser parseNewickTree
     """
-    with open(tree_file) as f:
-        newick = f.readline().strip()
-
-    nodes, _ = parseNewickTree(newick)
-    leaf_nodes = {n.name: n for n in nodes if is_leaf(n)}
-    leaves_ordered = [leaf_nodes[name] for name in names]
-
-    T = get_D_ordered(nodes, leaves_ordered)  # path lengths between tips    
-    m = 2.0 / np.max(T)
-    
-    T /= np.max(T)
+    with open(tree_file, encoding="utf-8-sig") as f:
+        nodes, leaves = parse_tree(f.read().strip())
+    T = get_D_ordered(nodes, tree_tips(leaves, names))
+    diameter = np.max(T)
+    if not np.isfinite(diameter) or diameter <= 0:
+        raise ValueError("The input taxa must span a finite, positive tree distance")
+    T /= diameter
     T *= 2.0
-    scale_edges(nodes, m)
+    scale_edges(nodes, 2.0 / diameter)
     
     return T, nodes
 

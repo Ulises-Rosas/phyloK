@@ -1,4 +1,4 @@
-"""Train phyloK models, predict from saved fits, and perturb simulation trees."""
+"""Train phyloK models, predict from saved fits, and impute missing traits."""
 
 import argparse
 import csv
@@ -6,14 +6,15 @@ import pickle
 from pathlib import Path
 
 import numpy as np
-from phylokrr.treeio import dfs_distances, get_adj, get_C, is_leaf, parseNewickTree
+from phylokrr.treeio import dfs_distances, get_adj, get_C
 
 from phyloK import __version__
 from phyloK.alpha_beta_weighting import alpha_weighting, split_data_idx
 from phyloK.block_cross_validation import k_fold_cv_weigthed
 from phyloK.phyloK_v2 import Logistic, Multinomial, PhyloKernel, R_u
-from phyloK.tree_perturbation import perturb_trees
-from phyloK.tree_solve import get_D_ordered, get_training_tree, scale_edges
+from phyloK.imputation import impute, validation_split
+from phyloK.imputation_cli import add_imputation_arguments, float_argument, imputation_options
+from phyloK.tree_solve import get_D_ordered, get_training_tree, parse_tree, scale_edges, tree_tips
 
 
 MODELS = {"logistic": Logistic, "continuous": PhyloKernel, "multinomial": Multinomial}
@@ -37,20 +38,68 @@ def read_csv(path):
     return header, rows
 
 
-def read_traits(path, training=False):
+def read_matrix(path, *, allow_species=False):
+    """
+    Read a CSV matrix of taxa and traits, returning the header, species names, and columns.
+
+    Returns:
+        header: list of column names
+        id_column: name of the species column
+        species: array of species names
+        columns: dict of {column name: array of values}
+    """
     # path = args.input
-    # training = True
     header, rows = read_csv(path)
-    if not rows or "spps" not in header or (training and "y" not in header):
-        required = "spps and y" if training else "spps"
-        raise ValueError(f"{path} needs at least one data row and columns {required}")
+    id_column = "species" if allow_species and "spps" not in header else "spps"
+    if not rows or id_column not in header:
+        raise ValueError(f"{path} needs at least one data row and a spps column")
 
-
+    # col name: values
     columns = {name: np.asarray(values) for name, values in zip(header, zip(*rows))}
-    species = columns.pop("spps")
+
+    # take out species names
+    species = columns.pop(id_column)
+
     if "" in species or len(set(species)) != len(species):
-        raise ValueError("The spps column must contain unique, nonempty taxon names")
+        raise ValueError(f"The {id_column} column must contain unique, nonempty taxon names")
+
+    """
+    This is a test example of the expected input format:
+    header = ['spps', 'wing_length', 'habitat', 'y']
+    id_column = 'spps'
+    species = np.array(['Taxon_01', 'Taxon_02', 'Taxon_03', 'Taxon_04', 'Taxon_05',
+       'Taxon_06', 'Taxon_07', 'Taxon_08', 'Taxon_09', 'Taxon_10',
+       'Taxon_11', 'Taxon_12', 'Taxon_13', 'Taxon_14', 'Taxon_15',
+       'Taxon_16'], dtype='<U8')
+    columns =  {'wing_length': np.array(['12.5', '11.9', '13.1', '12.2', '9.8', '10.2', '10.7', '10.1',
+                        '13.4', '12.8', '12.0', '12.4', '9.4', '10.5', '9.9', '10.3'], dtype='<U4'),
+                'habitat': np.array(['forest', 'forest', 'coast', 'coast', 'coast', 'coast', 'forest',
+                        'forest', 'coast', 'forest', 'forest', 'coast', 'forest', 'coast',
+                        'forest', 'coast'], dtype='<U6'),
+                'y': np.array(['carnivore', 'carnivore', 'carnivore', '', 'herbivore',
+                        'herbivore', 'herbivore', 'herbivore', 'carnivore', 'carnivore',
+                        'carnivore', 'carnivore', 'herbivore', 'herbivore', 'herbivore',
+                        ''], dtype='<U9')}
+    """    
     
+    return header, id_column, species, columns
+
+
+def read_traits(path, training=False):
+    """
+    Read a CSV matrix of taxa and traits, returning the species names, response values, and predictor columns.
+
+    Returns:
+        species: array of species names
+        y: array of response values (or None if not present)
+        columns: dict of {column name: array of values}
+            where the response column 'y' is removed from columns and returned separately.
+    """
+    _, _, species, columns = read_matrix(path)
+    if training and "y" not in columns:
+        raise ValueError(f"{path} needs a y column for training")
+    # columns.pop("y", None) will remove the 'y' column from columns and return its value if it exists,
+    # otherwise it returns None.
     return species, columns.pop("y", None), columns
 
 
@@ -141,32 +190,9 @@ def transform_predictors(columns, preprocessing):
     return np.column_stack(blocks).astype(float)
 
 
-def parse_tree(newick):
-    if not newick.endswith(";"):
-        raise ValueError("The tree must be a semicolon-terminated Newick tree")
-    try:
-        nodes, root = parseNewickTree(newick)
-    except (AssertionError, AttributeError, IndexError, TypeError, ValueError) as exc:
-        raise ValueError("Could not parse the Newick tree") from exc
-    if is_leaf(root) or any(
-        not is_leaf(node) and (node.left is None or node.right is None or isinstance(node.right, list))
-        for node in nodes
-    ):
-        raise ValueError("The phylogeny must be a rooted binary tree")
-    if any(not np.isfinite(node.branch_length) or node.branch_length < 0 for node in nodes):
-        raise ValueError("Tree branch lengths must be finite and nonnegative")
-    tips = [node for node in nodes if is_leaf(node)]
-    leaves = {node.name: node for node in tips}
-    if len(leaves) != len(tips):
-        raise ValueError("Each tree tip must have a unique name")
-    return nodes, leaves
-
-
-def tree_tips(leaves, names):
-    missing = sorted(set(names).difference(leaves))
-    if missing:
-        raise ValueError(f"Taxa missing from the tree: {', '.join(missing[:5])}")
-    return [leaves[name] for name in names]
+def tree_weights(newick, species, split_weight):
+    weights = alpha_weighting(newick, alpha=split_weight, tol=1e-15)
+    return np.array([weights[name] for name in species])
 
 
 def partition(y, species, newick, args):
@@ -183,8 +209,7 @@ def partition(y, species, newick, args):
     if test_count == 0:
         raise ValueError("The tree split would hold out zero taxa. Use a larger --test-fraction or --split missing")
     
-    weights = alpha_weighting(newick, alpha=args.split_weight, tol=1e-15)
-    weights = np.array([weights[name] for name in species])
+    weights = tree_weights(newick, species, args.split_weight)
     weights /= weights.sum()
     holdout, train = split_data_idx(test_count, weights, np.random.default_rng(args.seed))
 
@@ -381,27 +406,190 @@ def infer(args):
             writer.writerow([name, prediction, *probs] + ([y[i]] if y is not None else []))
     print(f"Wrote predictions for {len(species)} taxa to {args.out}")
 
-def read_newick_files(paths):
-    for path in paths:
-        with path.open(encoding="utf-8-sig") as stream:
-            for line in stream:
-                tree = line.strip()
-                if tree and not tree.startswith("#"):
-                    yield tree
 
-def perturb(args):
-    trees = perturb_trees(read_newick_files(args.input), spr_moves=args.spr_moves,
-                          branch_variance=args.branch_variance, seed=args.seed)
-    check_output_path(args.out, args.input)
-    first = next(trees, None)
-    if first is None:
-        raise ValueError("No input trees found")
-    count = 1
-    with args.out.open("w", encoding="utf-8") as output:
-        output.write(first + "\n")
-        for count, tree in enumerate(trees, 2):
-            output.write(tree + "\n")
-    print(f"Wrote {count} perturbed trees to {args.out}")
+def encode_imputation_columns(columns, types, nan_char):
+    """Map each input trait to one numeric column or a joint one-hot block.
+
+    The comments follow four taxa in input order, with nan_char="".
+    Each column is a NumPy array of strings.
+
+    >>> columns = {"mass": np.array(["12", "", "8", "10", "12"]),
+    ...            "habitat": np.array(["forest", "coast", "", "forest", "desert"]),
+    ...            "flies": np.array(["yes", "no", "yes", "", "yes"])}
+    >>> types = {"habitat": "categorical", "flies": "binary"}
+    >>> X, groups, var_types, levels = encode_imputation_columns(columns, types, "")
+    >>> X
+     array([[12.,  0.,  0.,  1.,  1.],
+            [nan,  1.,  0.,  0.,  0.],
+            [ 8., nan, nan, nan,  1.],
+            [10.,  0.,  0.,  1., nan],
+            [12.,  0.,  1.,  0.,  1.]])
+    >>> groups
+    {'mass': (0,), 'habitat': (1, 2, 3), 'flies': (4,)}
+    >>> var_types
+    {(0,): 'continuous', (1, 2, 3): 'multinomial', (4,): 'logistic'}
+    >>> levels
+    {'habitat': ['coast', 'desert', 'forest'], 'flies': ['no', 'yes']}
+    """
+    # 1. Collect one numeric block per trait. The dictionaries track where
+    # each block goes, which model fits it, and how to recover its labels.
+    blocks, groups, var_types, levels = [], {}, {}, {}
+    # start is the next available column index in X.
+    start = 0
+    for name, values in columns.items():
+        # name = 'habitat'
+        # values = columns[name]
+
+        # 2. Use the declared type. An unlisted trait such as mass is continuous.
+        kind = types.get(name, "continuous")
+        # 3. Encode only observed rows. For habitat the mask is
+        # [True, True, False, True]. At least one taxon must supply a value.
+        observed = values != nan_char
+        if not observed.any():
+            raise ValueError(f"Trait {name!r} has no observed values")
+            
+        if kind in ("categorical", "binary"):
+            # 4a. np.unique sorts the labels and gives each observation its
+            # index in that list. For habitat, labels = ["coast", "forest"]
+            # and codes = [1, 0, 1]. Thus labels[codes] recovers values[observed].
+
+            # or in the case of habitat it encoded as 
+            # codes = [2, 0, 2, 1] and labels = ['coast', 'desert', 'forest']
+            # codes essentially gives numeric values for each unique label in the observed values.
+            # for instance: 
+            # observation 1:  2 ('forest'), 
+            # observation 2:  0 ('coast'), 
+            # observation 3:  2 ('forest'), 
+            # observation 4:  1 ('desert').
+            labels, codes = np.unique(values[observed], return_inverse=True)
+
+            # An empty label can reach here if nan_char is a different token.
+            # A binary trait can have at most two distinct observed labels.
+            if "" in labels or (kind == "binary" and len(labels) > 2):
+                raise ValueError(f"Invalid {kind} values in trait {name!r}")
+            # Save the label order so completed_columns can decode predictions.
+            levels[name] = labels.tolist()
+            if kind == "binary" or len(labels) == 1:
+                # For flies, "no" maps to 0 and "yes" to 1. Adding an axis
+                # turns [1, 0, 1] into a single column [[1], [0], [1]].
+                # A trait with only one observed label gets all zeros.
+                kind = "logistic"
+                encoded = codes[:, None]
+            else:
+                # Compare each code with every label index to get one-hot rows.
+                # np.arange(len(labels)) creates a vector of [0, 1, ..., k-1] for k labels. 
+                # and codes[:, None] is vector that has index for each label.
+                # For instance if codes = [2, 0, 2, 1] and len(labels) = 3, 
+                # [[2],  ==   [0, 1, 2] => [False, False, True]
+                #  [0],  ==   [0, 1, 2] => [True, False, False]
+                #  [2],  ==   [0, 1, 2] => [False, False, True]
+                #  [1]]  ==   [0, 1, 2] => [False, True, False]
+
+                kind = "multinomial"
+                encoded = (codes[:, None] == np.arange(len(labels)))
+        else:
+            # 4b. Parse continuous and ordinal values as finite numbers.
+            # The observed mass values become [[12.], [8.], [10.]].
+            encoded = numeric_values(values[observed], name)[:, None]
+        # 5. Restore the original row positions. Start with NaN everywhere
+        # and fill only observed rows, converting Boolean indicators to floats.
+        # The third taxon's missing habitat remains [NaN, NaN].
+        width = encoded.shape[1]
+        block = np.full((len(values), width), np.nan)
+        block[observed] = encoded
+        blocks.append(block)
+        # 6. Register the whole block as one prediction target. After mass,
+        # start = 1 and habitat has width 2, so its group is (1, 2).
+        # The next trait, flies, starts at column 3.
+        groups[name] = tuple(range(start, start + width))
+        var_types[groups[name]] = kind
+        start += width
+    # 7. Join blocks side by side, keeping one row per taxon. The example
+    # has four columns in order: mass, coast, forest, and flies.
+    return np.column_stack(blocks), groups, var_types, levels
+
+
+def completed_columns(columns, fitted, groups, var_types, levels, nan_char):
+    """Restore original labels and fill only the cells marked missing."""
+
+    # print("fitted: ", fitted, flush=True)
+    result = {}
+    for name, values in columns.items():
+        cols = groups[name]
+        kind = var_types[cols]
+        missing = values == nan_char
+        output = values.astype(object)
+        predictions = fitted[np.ix_(missing, cols)]
+        if kind == "multinomial":
+            output[missing] = np.asarray(levels[name])[predictions.argmax(axis=1)]
+        elif kind == "logistic":
+            labels = np.asarray(levels[name])
+            codes = (predictions[:, 0] >= 0.5).astype(int)
+            output[missing] = labels[np.minimum(codes, len(labels) - 1)]
+        elif kind == "ordinal":
+            observed, indices = np.unique(values[~missing].astype(float), return_index=True)
+            closest = np.abs(predictions - observed).argmin(axis=1)
+            output[missing] = values[~missing][indices[closest]]
+        else:
+            output[missing] = predictions[:, 0]
+        result[name] = output
+    return result
+
+
+def impute_csv(args):
+    """Write the completed table and a matching pickle of fitted values and diagnostics."""
+    csv_path = args.out if args.out.suffix else args.out.with_suffix(".csv")
+    pickle_path = csv_path.with_suffix(".pkl")
+    inputs = (args.input, args.types, args.tree)
+    check_output_path(csv_path, inputs)
+    check_output_path(pickle_path, (*inputs, csv_path))
+    header, id_column, species, columns = read_matrix(args.input, allow_species=True)
+    if not columns:
+        raise ValueError("Supply at least one trait column")
+    types = read_types(args.types, columns)
+    matrix, groups, var_types, levels = encode_imputation_columns(columns, types, args.nan_char)
+    print("Vartypes:", var_types.items(), flush=True)
+    targets = val_idx = None
+    if args.test_fraction:
+        newick = args.tree.read_text(encoding="utf-8-sig").strip()
+        _, leaves = parse_tree(newick)
+        tree_tips(leaves, species)
+        weights = tree_weights(newick, species, args.split_weight)
+        targets, val_idx = validation_split(matrix, var_types, weights, args.test_fraction, args.seed)
+        if not args.quiet:
+            count = sum(map(len, val_idx.values()))
+            print(f"Held out {count} observed values across {len(val_idx)} traits for validation.", flush=True)
+    fitted, monitor, errors = impute(
+        matrix, X_val=targets, val_idx=val_idx, names=species, tree_file=args.tree,
+        var_types=var_types, **imputation_options(args),
+    )
+
+    # print("fitted: ", fitted, flush=True)
+    validation = {}
+    if val_idx:
+        validation = {"val_idx": val_idx, "X_val": targets, "X_val_fitted": monitor.validation_predictions}
+        # The validation predictions are diagnostics. Keep every observed value in both outputs.
+        for cols, rows in val_idx.items():
+            index = np.ix_(rows, cols)
+            fitted[index] = matrix[index]
+        if not args.quiet:
+            print(f"Returning epoch {monitor.returned_epoch} with validation error "
+                  f"{errors[monitor.returned_epoch]:.6g}.")
+    completed = completed_columns(columns, fitted, groups, var_types, levels, args.nan_char)
+    completed[id_column] = species
+    with csv_path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(header)
+        writer.writerows(zip(*(completed[name] for name in header)))
+    with pickle_path.open("wb") as stream:
+        pickle.dump({
+            "X_fitted": fitted, "monitor": monitor, "val_errors": errors,
+            "species": species, "columns": groups, "var_types": var_types, "levels": levels,
+            **validation,
+        }, stream, protocol=pickle.HIGHEST_PROTOCOL)
+    if not args.quiet:
+        print(f"Wrote {csv_path} and {pickle_path} ({monitor.stop_reason})")
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="phylok", description=__doc__)
@@ -409,10 +597,14 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     training = commands.add_parser("train", help="Train and save a model")
     prediction = commands.add_parser("infer", help="Predict traits from a saved model")
-    perturbation = commands.add_parser("perturb-trees", help="Add error to rooted binary Newick trees")
-    for command in (training, prediction):
+    imputation = commands.add_parser(
+        "imputation", help="Fill missing traits in a CSV matrix",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    for command in (training, prediction, imputation):
         command.add_argument("--in", dest="input", type=Path, required=True, help="Input trait CSV")
-        command.add_argument("--out", type=Path, required=True, help="Output file")
+        output_help = "Completed CSV and matching .pkl file" if command is imputation else "Output file"
+        command.add_argument("--out", type=Path, required=True, help=output_help)
     training.add_argument("--tree", type=Path, required=True, help="Rooted binary Newick tree")
     training.add_argument("--regression", choices=MODELS, default="logistic")
     training.add_argument("--types", type=Path, help="Predictor  metadata CSV with column and type headers")
@@ -433,13 +625,13 @@ def main(argv=None):
     prediction.add_argument("--tree", type=Path, help="Newick tree including training and query taxa")
     prediction.add_argument("--holdout", action="store_true", help="Predict only taxa held out at training")
     prediction.add_argument("--no-correction", action="store_true", help="Skip the residual prediction correction")
-    perturbation.add_argument("--in", dest="input", type=Path, nargs="+", required=True,
-                              help="Newick files with one tree per line")
-    perturbation.add_argument("--out", type=Path, required=True, help="Output Newick file")
-    perturbation.add_argument("--spr-moves", type=int, default=0, help="Number of SPR moves per tree")
-    perturbation.add_argument("--branch-variance", type=float, default=0.0,
-                              help="Displacement variance as a multiple of the squared parent edge length")
-    perturbation.add_argument("--seed", type=int, help="Seed for reproducible perturbations")
+    imputation.add_argument("--tree", type=Path, required=True, help="Rooted binary Newick tree")
+    imputation.add_argument("--types", type=Path, help="Optional column,type CSV. Unlisted traits are continuous")
+    imputation.add_argument("--test-fraction", type=float, default=0.2,
+                            help="Fraction of observed values per trait held out for validation. Zero disables it")
+    imputation.add_argument("--split-weight", type=float_argument(), default=2.0,
+                            help="Tree sampling exponent for the validation split")
+    add_imputation_arguments(imputation)
     args = parser.parse_args(argv)
 
     if args.command == "train":
@@ -451,11 +643,24 @@ def main(argv=None):
                for value in (args.split_weight, args.tol, args.lam, args.gamma)):
             parser.error("Split weight, tolerance, lambda, and gamma must be finite and positive")
     try:
-        {"train": train, "infer": infer, "perturb-trees": perturb}[args.command](args)
-    except (OSError, EOFError, KeyError, TypeError, ValueError, csv.Error,
+        {"train": train, "infer": infer, "imputation": impute_csv}[args.command](args)
+    except (OSError, EOFError, KeyError, TypeError, ValueError, ImportError, csv.Error,
             pickle.UnpicklingError, np.linalg.LinAlgError) as exc:
         parser.error(str(exc))
 
 
 if __name__ == "__main__":
     main()
+
+
+"""
+phylok imputation --in examples/imputation/traits.csv \
+        --tree examples/imputation/taxa.nwk\
+        --types examples/imputation/types.csv\
+        --out completed.csv\
+        --test-fraction 0.2\
+        --max-epochs 5\
+        --cores 4\
+        --sample 100\
+        --folds 3
+"""
